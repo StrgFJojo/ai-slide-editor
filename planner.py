@@ -1,7 +1,11 @@
 """
 Planner: convert a chat conversation into a validated ActionPlan.
 
-Primary path: LLM-based plan generation via the translator agent.
+The planner extracts the most recent precise instruction block
+(delimited by markers) from the chat history and sends ONLY those
+instructions to the translator agent. The translator does mechanical
+object-ID mapping — no interpretation or quantification.
+
 Fallback: deterministic string-matching for simple instructions (useful
 when no API key is configured or during testing).
 """
@@ -9,7 +13,7 @@ when no API key is configured or during testing).
 from __future__ import annotations
 
 import logging
-from typing import Optional, Set
+from typing import List, Optional, Set
 
 from .schemas import (
     ActionPlan,
@@ -21,10 +25,36 @@ from .schemas import (
     ReferenceStyleSummary,
     SceneGraph,
 )
-from .prompts import build_plan_system_prompt, FORBIDDEN_FILL_COLORS
+from .prompts import (
+    build_plan_system_prompt,
+    FORBIDDEN_FILL_COLORS,
+    INSTRUCTION_BLOCK_START,
+    INSTRUCTION_BLOCK_END,
+)
 from .validator import validate_scene
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Instruction extraction
+# ---------------------------------------------------------------------------
+
+def extract_precise_instructions(messages: List[ChatMessage]) -> Optional[str]:
+    """
+    Walk the chat history backwards and find the most recent message
+    containing a precise instruction block (delimited by markers).
+    Returns the instruction text, or None if no block was found.
+    """
+    for msg in reversed(messages):
+        content = msg.content
+        start_idx = content.rfind(INSTRUCTION_BLOCK_START)
+        end_idx = content.rfind(INSTRUCTION_BLOCK_END)
+        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+            block = content[start_idx + len(INSTRUCTION_BLOCK_START):end_idx].strip()
+            if block:
+                return block
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -56,25 +86,44 @@ def validate_plan(plan: ActionPlan, scene: SceneGraph) -> ActionPlan:
 
 async def generate_plan_from_chat(
     scene: SceneGraph,
-    messages: list[ChatMessage],
+    messages: List[ChatMessage],
     reference_style: Optional[ReferenceStyleSummary] = None,
 ) -> ActionPlan:
     """
-    Use the LLM translator agent to convert the conversation into an
-    ActionPlan. Falls back to a no-op plan on import/runtime errors
-    (e.g. missing API key).
+    Extract precise instructions from the conversation, then send
+    them to the translator agent for mechanical object-ID mapping.
     """
     try:
         from .llm import generate_action_plan
     except Exception as exc:
         logger.error("LLM module unavailable: %s", exc)
         return ActionPlan(
-            description="LLM unavailable – no actions generated.",
+            description="LLM unavailable — no actions generated.",
             actions=[],
         )
 
+    instructions = extract_precise_instructions(messages)
+    if not instructions:
+        return ActionPlan(
+            description="No precise instruction block found in the conversation. "
+                        "Ask the assistant to produce specific instructions first.",
+            actions=[],
+        )
+
+    # Build a focused message list for the translator: just the instructions
+    translator_messages = [
+        ChatMessage(
+            role=ChatRole.USER,
+            content=(
+                "Here are the exact editing instructions to apply. "
+                "Map each one to the correct object and produce the action plan.\n\n"
+                f"{instructions}"
+            ),
+        )
+    ]
+
     system_prompt = build_plan_system_prompt(scene, reference_style)
-    plan = await generate_action_plan(messages, system_prompt)
+    plan = await generate_action_plan(translator_messages, system_prompt)
     return validate_plan(plan, scene)
 
 
