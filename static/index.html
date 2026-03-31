@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AI Slide Editor – Test Console</title>
+<style>
+  body { font-family: monospace; max-width: 900px; margin: 2rem auto; }
+  h1 { font-size: 1.3rem; }
+  section { margin: 1.5rem 0; }
+  label { display: block; margin: .4rem 0 .2rem; font-weight: bold; }
+  button { margin: .3rem .3rem .3rem 0; padding: .35rem .8rem; cursor: pointer; }
+  pre {
+    background: #f4f4f4;
+    padding: .8rem;
+    overflow-x: auto;
+    max-height: 400px;
+    border: 1px solid #ccc;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .error { color: #c00; }
+  #status { margin-top: .5rem; font-style: italic; }
+</style>
+</head>
+<body>
+
+<h1>AI Slide Editor – Test Console</h1>
+
+<!-- Upload & controls -->
+<section>
+  <label for="pptxFile">PPTX File</label>
+  <input type="file" id="pptxFile" accept=".pptx" />
+
+  <label for="slideIndex">Slide index (0-based)</label>
+  <input type="number" id="slideIndex" value="0" min="0" style="width:60px" />
+
+  <label for="instruction">Instruction</label>
+  <input type="text" id="instruction" placeholder='e.g. "align left" or "set fill color: 00FF00"' style="width:100%" />
+</section>
+
+<section>
+  <button id="btnParse">Parse Slide</button>
+  <button id="btnPlan" disabled>Plan Edits</button>
+  <button id="btnApply" disabled>Apply Edits</button>
+  <div id="status"></div>
+</section>
+
+<!-- Output panels -->
+<section>
+  <label>Scene Graph</label>
+  <pre id="outScene">—</pre>
+</section>
+
+<section>
+  <label>Action Plan</label>
+  <pre id="outPlan">—</pre>
+</section>
+
+<section>
+  <label>Apply Result</label>
+  <pre id="outApply">—</pre>
+</section>
+
+<script>
+(function () {
+  const $ = (sel) => document.querySelector(sel);
+
+  // In-memory state shared between steps.
+  let sceneGraph = null;
+  let actionPlan = null;
+
+  const status = (msg, isError) => {
+    const el = $("#status");
+    el.textContent = msg;
+    el.className = isError ? "error" : "";
+  };
+
+  const pretty = (obj) => JSON.stringify(obj, null, 2);
+
+  // ── Parse Slide ──────────────────────────────────────────────
+  $("#btnParse").addEventListener("click", async () => {
+    const fileInput = $("#pptxFile");
+    if (!fileInput.files.length) {
+      status("Select a .pptx file first.", true);
+      return;
+    }
+
+    const form = new FormData();
+    form.append("pptx_file", fileInput.files[0]);
+    const slideIndex = parseInt($("#slideIndex").value, 10) || 0;
+
+    status("Parsing slide…");
+    try {
+      const res = await fetch(`/parse-slide?slide_index=${slideIndex}`, {
+        method: "POST",
+        body: form,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+
+      sceneGraph = data.scene_graph;
+      actionPlan = null;
+
+      $("#outScene").textContent = pretty(sceneGraph);
+      $("#outPlan").textContent  = "—";
+      $("#outApply").textContent = "—";
+
+      $("#btnPlan").disabled  = false;
+      $("#btnApply").disabled = true;
+      status(`Parsed ${sceneGraph.objects.length} object(s).`);
+    } catch (err) {
+      status("Parse error: " + err.message, true);
+    }
+  });
+
+  // ── Plan Edits ───────────────────────────────────────────────
+  $("#btnPlan").addEventListener("click", async () => {
+    const instruction = $("#instruction").value.trim();
+    if (!instruction) {
+      status("Enter an instruction first.", true);
+      return;
+    }
+    if (!sceneGraph) {
+      status("Parse a slide first.", true);
+      return;
+    }
+
+    status("Planning edits…");
+    try {
+      const res = await fetch("/plan-edits", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scene_graph: sceneGraph, instruction }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+
+      actionPlan = data.action_plan;
+
+      $("#outPlan").textContent  = pretty(actionPlan);
+      $("#outApply").textContent = "—";
+
+      $("#btnApply").disabled = actionPlan.actions.length === 0;
+      status(`Plan created with ${actionPlan.actions.length} action(s).`);
+    } catch (err) {
+      status("Plan error: " + err.message, true);
+    }
+  });
+
+  // ── Apply Edits ──────────────────────────────────────────────
+  $("#btnApply").addEventListener("click", async () => {
+    if (!sceneGraph || !actionPlan) {
+      status("Parse a slide and plan edits first.", true);
+      return;
+    }
+
+    status("Applying edits…");
+    try {
+      const res = await fetch("/apply-edits", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scene_graph: sceneGraph, action_plan: actionPlan }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+
+      const updatedScene = data.updated_scene_graph;
+      $("#outApply").textContent = pretty(updatedScene);
+
+      // Replace in-memory scene graph so user can iterate.
+      sceneGraph = updatedScene;
+      actionPlan = null;
+      $("#outScene").textContent = pretty(sceneGraph);
+      $("#outPlan").textContent  = "—";
+      $("#btnApply").disabled = true;
+
+      status("Edits applied. Scene graph updated in memory.");
+    } catch (err) {
+      status("Apply error: " + err.message, true);
+    }
+  });
+})();
+</script>
+</body>
+</html>
